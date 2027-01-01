@@ -20,36 +20,64 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - run: npm ci
-      - run: npm run lint
-      - run: npm run build
-      - name: Preparar navegador para os testes
+      - name: Install dependencies
+        id: dependencies
         run: |
+          set -o pipefail
+          npm ci 2>&1 | tee "$RUNNER_TEMP/dependencies.log"
+      - name: Run lint
+        id: lint
+        run: |
+          set -o pipefail
+          npm run lint 2>&1 | tee "$RUNNER_TEMP/lint.log"
+      - name: Build web app
+        id: web_build
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee "$RUNNER_TEMP/web-build.log"
+      - name: Preparar navegador para os testes
+        id: browser_setup
+        run: |
+          set -o pipefail
           if chrome=$(command -v google-chrome); then
             echo "CHROMIUM_PATH=$chrome" >> "$GITHUB_ENV"
+            echo "Chrome encontrado em $chrome"
           else
-            npx playwright install --with-deps chromium
+            npx playwright install --with-deps chromium 2>&1 | tee "$RUNNER_TEMP/browser-setup.log"
           fi
-      - run: npm test
+      - name: Run tests
+        id: tests
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee "$RUNNER_TEMP/tests.log"
         env:
           CI: true
 
       - uses: actions/setup-java@v6
+        id: java
         with:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v6
+        id: gradle_setup
       - name: Instalar SDK Android 35
         uses: android-actions/setup-android@v4.0.4
+        id: android_sdk
         with:
           cmdline-tools-version: '15859902'
           log-accepted-android-sdk-licenses: false
           packages: 'platform-tools platforms;android-35 build-tools;36.0.0'
       - name: Gerar APK de teste
+        id: apk_build
         working-directory: android
-        run: ./gradlew --no-daemon :app:assembleDebug
-      - name: Verificar APK
         run: |
+          set -o pipefail
+          ./gradlew --no-daemon :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/apk-build.log"
+      - name: Verificar APK
+        id: apk_verify
+        run: |
+          set -o pipefail
+          {
           apk=android/app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
           entries=$(unzip -Z -1 "$apk")
@@ -74,8 +102,39 @@ jobs:
           for portrait in lume.png nina.png risco.webp kira.png cipher.png vex.png archon.png; do
             grep -Fx "assets/avatars/$portrait" <<< "$entries"
           done
+          } 2>&1 | tee "$RUNNER_TEMP/apk-verify.log"
       - uses: actions/upload-artifact@v7.0.2
+        id: apk_artifact
         with:
           name: NeonClash-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+          retention-days: 3
+      - name: Summarize Android results
+        if: always()
+        env:
+          DEPENDENCIES_OUTCOME: ${{ steps.dependencies.outcome }}
+          LINT_OUTCOME: ${{ steps.lint.outcome }}
+          WEB_BUILD_OUTCOME: ${{ steps.web_build.outcome }}
+          BROWSER_OUTCOME: ${{ steps.browser_setup.outcome }}
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+          JAVA_OUTCOME: ${{ steps.java.outcome }}
+          GRADLE_SETUP_OUTCOME: ${{ steps.gradle_setup.outcome }}
+          ANDROID_SDK_OUTCOME: ${{ steps.android_sdk.outcome }}
+          APK_BUILD_OUTCOME: ${{ steps.apk_build.outcome }}
+          APK_VERIFY_OUTCOME: ${{ steps.apk_verify.outcome }}
+          APK_ARTIFACT_OUTCOME: ${{ steps.apk_artifact.outcome }}
+        run: |
+          python3 .github/scripts/summarize-workflow-failures.py "Android checks" \
+            --task "Install dependencies" "$DEPENDENCIES_OUTCOME" "$RUNNER_TEMP/dependencies.log" \
+            --task "Lint" "$LINT_OUTCOME" "$RUNNER_TEMP/lint.log" \
+            --task "Build web app" "$WEB_BUILD_OUTCOME" "$RUNNER_TEMP/web-build.log" \
+            --task "Set up browser" "$BROWSER_OUTCOME" "$RUNNER_TEMP/browser-setup.log" \
+            --task "Tests" "$TESTS_OUTCOME" "$RUNNER_TEMP/tests.log" \
+            --task "Set up Java" "$JAVA_OUTCOME" "" \
+            --task "Set up Gradle" "$GRADLE_SETUP_OUTCOME" "" \
+            --task "Install Android SDK" "$ANDROID_SDK_OUTCOME" "" \
+            --task "Build APK" "$APK_BUILD_OUTCOME" "$RUNNER_TEMP/apk-build.log" \
+            --task "Verify APK" "$APK_VERIFY_OUTCOME" "$RUNNER_TEMP/apk-verify.log" \
+            --task "Upload APK artifact" "$APK_ARTIFACT_OUTCOME" "" \
+            >> "$GITHUB_STEP_SUMMARY"
